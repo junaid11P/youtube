@@ -27,8 +27,6 @@ ELEVENLABS_VOICE_ID = os.getenv(
 ).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
-TIKTOK_VOICES = {"male": "en_us_006", "female": "en_us_001"}
-
 
 def get_font(size, bold=True):
   paths = (
@@ -127,33 +125,39 @@ def get_scene_background(scene: dict, scene_idx: int) -> Image.Image:
       )
       url = (
           "https://generativelanguage.googleapis.com/v1beta/models/"
-          f"imagen-3.0-generate-002:predict?key={GEMINI_API_KEY}"
+          f"gemini-2.5-flash-image:generateContent?key={GEMINI_API_KEY}"
       )
       resp = requests.post(
           url,
           json={
-              "instances": [{"prompt": prompt}],
-              "parameters": {"sampleCount": 1, "aspectRatio": "9:16"},
+              "contents": [{"parts": [{"text": prompt}]}],
+              "generationConfig": {"responseModalities": ["IMAGE"]},
           },
           timeout=25,
       )
       if resp.status_code == 200:
-        preds = resp.json().get("predictions") or []
-        b64_img = preds[0].get("bytesBase64Encoded") if preds else None
-        if b64_img:
-          raw_bytes = base64.b64decode(b64_img)
-          with open(cached_path, "wb") as f:
-            f.write(raw_bytes)
-          return Image.open(cached_path).convert("RGB").resize((W, H))
+        candidates = resp.json().get("candidates") or []
+        parts = (
+            (candidates[0].get("content") or {}).get("parts") or []
+            if candidates
+            else []
+        )
+        for p in parts:
+          inline = p.get("inlineData") or p.get("inline_data")
+          if inline and inline.get("data"):
+            raw_bytes = base64.b64decode(inline["data"])
+            with open(cached_path, "wb") as f:
+              f.write(raw_bytes)
+            return Image.open(cached_path).convert("RGB").resize((W, H))
+      else:
+        print(f"[bg] Gemini image status {resp.status_code}, using local backdrop")
     except Exception as exc:
       print(f"[bg] background generation fallback: {exc}")
 
-  # Fallback textured street/ground backdrop when no background image API is used
   bg = Image.new("RGB", (W, H), (165, 138, 102))
   draw = ImageDraw.Draw(bg)
   draw.rectangle([0, 0, W, 520], fill=(176, 154, 122))
   draw.rectangle([0, 520, W, H], fill=(148, 116, 78))
-  # Simple buildings & horizon depth
   draw.rectangle([0, 120, 190, 540], fill=(138, 86, 62))
   draw.rectangle([340, 210, W, 530], fill=(146, 122, 92))
   bg.save(cached_path)
@@ -175,16 +179,13 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
   cx = W // 2 + sway
   cy = 515 - bob
 
-  # Ground shadow under feet
   draw.ellipse([cx - 85, 725, cx + 85, 765], fill=(45, 34, 22))
 
-  # Legs & shoes
   draw.line([(cx - 18, cy + 85), (cx - 42, 735)], fill=(15, 15, 18), width=11)
   draw.line([(cx + 18, cy + 85), (cx + 46, 725)], fill=(15, 15, 18), width=11)
   draw.ellipse([cx - 64, 724, cx - 22, 748], fill=(15, 15, 18))
   draw.ellipse([cx + 30, 714, cx + 70, 738], fill=(15, 15, 18))
 
-  # Kurta + green vest
   draw.rounded_rectangle(
       [cx - 36, cy + 12, cx + 36, cy + 96],
       radius=14,
@@ -207,7 +208,6 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
       width=4,
   )
 
-  # Arms & white gloved hands
   gesture = int(18 * math.sin(t_norm * 4 * math.pi))
   draw.line(
       [(cx - 40, cy + 28), (cx - 108, cy + 145 + gesture)],
@@ -232,7 +232,6 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
       width=4,
   )
 
-  # Round white head + cap
   hx, hy, hr = cx + sway // 2, cy - 48, 62
   draw.ellipse(
       [hx - hr, hy - hr, hx + hr, hy + hr],
@@ -254,7 +253,6 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
       width=3,
   )
 
-  # Expressive eyes, eyebrows & mouth
   blinking = (frame_idx % 18) == 0
   for ex in (hx - 20, hx + 22):
     if blinking:
@@ -289,7 +287,6 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
 
 
 def render_frame(bg_img, scene, t_norm, frame_idx, f_cap):
-  # Subtle zoom/pan on background
   zoom = 1.0 + 0.04 * math.sin(t_norm * math.pi)
   zw, zh = int(W * zoom), int(H * zoom)
   resized = bg_img.resize((zw, zh), Image.Resampling.BILINEAR)
@@ -300,9 +297,11 @@ def render_frame(bg_img, scene, t_norm, frame_idx, f_cap):
 
   draw_rick_clips_character(draw, t_norm, frame_idx)
 
-  caption = str(
-      scene.get("on_screen_text") or scene.get("narration") or ""
-  ).strip().upper()
+  caption = (
+      str(scene.get("on_screen_text") or scene.get("narration") or "")
+      .strip()
+      .upper()
+  )
   if caption:
     words = caption.split()
     lines = [" ".join(words[:4]), " ".join(words[4:8])]
@@ -311,6 +310,215 @@ def render_frame(bg_img, scene, t_norm, frame_idx, f_cap):
       tw = bbox[2] - bbox[0]
       x_pos = max(20, (W - tw) // 2)
       y_pos = 640 + idx_l * 58
-      draw_outlined_text(draw, (x_pos, y_pos), line, f_cap, fill=(255, 224, 26), stroke=6)
+      draw_outlined_text(
+          draw, (x_pos, y_pos), line, f_cap, fill=(255, 224, 26), stroke=6
+      )
 
   return frame
+
+
+def build_audio(scenes, tmp_dir):
+  total_sec = max(3, sum(safe_seconds(sc.get("seconds"), 5) for sc in scenes))
+  out_wav = os.path.join(tmp_dir, "mix.wav")
+  concat_txt = os.path.join(tmp_dir, "concat.txt")
+  voice_wav = os.path.join(tmp_dir, "voice.wav")
+
+  seg_paths = []
+  for i, sc in enumerate(scenes):
+    secs = safe_seconds(sc.get("seconds"), 5)
+    raw_line = sc.get("narration") or sc.get("on_screen_text") or ""
+    voice_choice = "female" if i % 2 == 1 else "male"
+    mp3_p = os.path.join(tmp_dir, f"tts_{i}.mp3")
+    seg_wav = os.path.join(tmp_dir, f"seg_{i}.wav")
+
+    has_speech = synthesize_scene_mp3(
+        raw_line, mp3_p, voice_gender=voice_choice
+    )
+    if has_speech:
+      try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                mp3_p,
+                "-af",
+                f"apad=pad_dur={secs}",
+                "-t",
+                str(secs),
+                "-ar",
+                "44100",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                seg_wav,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+      except Exception as exc:
+        print(f"[audio] ffmpeg segment {i} failed, using silence: {exc}")
+        has_speech = False
+
+    if (
+        not has_speech
+        or not os.path.exists(seg_wav)
+        or os.path.getsize(seg_wav) == 0
+    ):
+      subprocess.run(
+          [
+              "ffmpeg",
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              f"anullsrc=r=44100:cl=mono:d={secs}",
+              "-c:a",
+              "pcm_s16le",
+              seg_wav,
+          ],
+          check=True,
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+      )
+    seg_paths.append(seg_wav)
+
+  with open(concat_txt, "w", encoding="utf-8") as f:
+    for p in seg_paths:
+      f.write(f"file '{p}'\n")
+
+  subprocess.run(
+      [
+          "ffmpeg",
+          "-y",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          concat_txt,
+          "-ar",
+          "44100",
+          "-ac",
+          "1",
+          "-c:a",
+          "pcm_s16le",
+          voice_wav,
+      ],
+      check=True,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+  )
+
+  subprocess.run(
+      [
+          "ffmpeg",
+          "-y",
+          "-i",
+          voice_wav,
+          "-f",
+          "lavfi",
+          "-i",
+          f"sine=frequency=110:duration={total_sec}",
+          "-filter_complex",
+          "[0:a]volume=1.4[vo];[1:a]volume=0.04[bed];[vo][bed]amix=inputs=2:duration=first[aout]",
+          "-map",
+          "[aout]",
+          "-ar",
+          "44100",
+          "-ac",
+          "1",
+          "-c:a",
+          "pcm_s16le",
+          out_wav,
+      ],
+      check=True,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+  )
+  return out_wav
+
+
+@app.post("/render")
+async def render_video(req: Request):
+  try:
+    body = await req.json()
+    raw_scenes = body.get("scenes") if isinstance(body, dict) else []
+    scenes = (
+        [s for s in raw_scenes if isinstance(s, dict)]
+        if isinstance(raw_scenes, list)
+        else []
+    )
+    if not scenes:
+      scenes = [
+          {
+              "seconds": 5,
+              "visual": "indian street",
+              "on_screen_text": "RICKS CLIPS STYLE",
+              "narration": (
+                  str(body.get("title") if isinstance(body, dict) else "")
+                  or "Short video clip"
+              ),
+          }
+      ]
+
+    vid_id = uuid.uuid4().hex[:10]
+    mp4_path = os.path.join(OUTPUT_DIR, f"{vid_id}.mp4")
+    f_cap = get_font(38, bold=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      frame_idx = 0
+      for i, sc in enumerate(scenes):
+        secs = safe_seconds(sc.get("seconds"), 5)
+        n_frames = max(1, secs * FPS)
+        bg_img = get_scene_background(sc, i)
+        for f in range(n_frames):
+          t_norm = f / max(1, n_frames)
+          img = render_frame(bg_img, sc, t_norm, frame_idx, f_cap)
+          img.save(os.path.join(tmp, f"f_{frame_idx:05d}.png"))
+          frame_idx += 1
+
+      audio_wav = build_audio(scenes, tmp)
+
+      subprocess.run(
+          [
+              "ffmpeg",
+              "-y",
+              "-framerate",
+              str(FPS),
+              "-i",
+              os.path.join(tmp, "f_%05d.png"),
+              "-i",
+              audio_wav,
+              "-c:v",
+              "libx264",
+              "-preset",
+              "ultrafast",
+              "-pix_fmt",
+              "yuv420p",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "128k",
+              "-shortest",
+              mp4_path,
+          ],
+          check=True,
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+      )
+
+    base_url = str(req.base_url).rstrip("/")
+    return {"video_url": f"{base_url}/video/{vid_id}.mp4"}
+  except Exception as exc:
+    return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.get("/video/{filename}")
+def get_video(filename: str):
+  path = os.path.join(OUTPUT_DIR, filename)
+  if not os.path.exists(path):
+    return JSONResponse({"error": "not found"}, status_code=404)
+  return FileResponse(path, media_type="video/mp4")
