@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import math
 import os
 import re
@@ -15,9 +13,7 @@ import requests
 
 app = FastAPI()
 OUTPUT_DIR = "/tmp/videos"
-BG_CACHE_DIR = "/tmp/bg_cache"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
-os.makedirs(BG_CACHE_DIR, exist_ok=True)
 
 W, H, FPS = 540, 960, 4
 
@@ -25,7 +21,6 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv(
     "ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb"
 ).strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 
 def get_font(size, bold=True):
@@ -46,9 +41,9 @@ def get_font(size, bold=True):
   return ImageFont.load_default()
 
 
-def safe_seconds(val, default=5):
+def safe_seconds(val, default=4):
   try:
-    return max(3, min(7, int(float(val))))
+    return max(3, min(6, int(float(val))))
   except (TypeError, ValueError):
     return default
 
@@ -60,13 +55,11 @@ def clean_text_for_speech(text: str) -> str:
   return re.sub(r"\s+", " ", text).strip()
 
 
-def synthesize_scene_mp3(
-    text: str, out_mp3: str, voice_gender: str = "male"
-) -> bool:
+def synthesize_scene_mp3(text: str, out_mp3: str) -> bool:
   cleaned = clean_text_for_speech(text)
   if not cleaned:
     return False
-  snippet = cleaned[:280]
+  snippet = cleaned[:260]
 
   if ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID:
     try:
@@ -85,7 +78,7 @@ def synthesize_scene_mp3(
               "model_id": "eleven_multilingual_v2",
               "voice_settings": {"stability": 0.45, "similarity_boost": 0.75},
           },
-          timeout=20,
+          timeout=12,
       )
       if resp.status_code == 200 and resp.content:
         with open(out_mp3, "wb") as f:
@@ -97,74 +90,53 @@ def synthesize_scene_mp3(
       print(f"[tts] ElevenLabs error: {exc}")
 
   try:
-    gTTS(text=snippet, lang="en", slow=False).save(out_mp3)
+    gTTS(text=snippet, lang="hi", slow=False).save(out_mp3)
     return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 0
   except Exception as exc:
     print(f"[tts] gTTS error: {exc}")
     return False
 
 
-def get_scene_background(scene: dict, scene_idx: int) -> Image.Image:
-  visual_desc = str(
-      scene.get("visual") or scene.get("scene_description") or "indian street"
-  ).strip()
-  cache_key = hashlib.md5(
-      f"{scene_idx}:{visual_desc}".encode("utf-8")
-  ).hexdigest()
-  cached_path = os.path.join(BG_CACHE_DIR, f"{cache_key}.png")
-
-  if os.path.exists(cached_path):
-    return Image.open(cached_path).convert("RGB").resize((W, H))
-
-  if GEMINI_API_KEY:
-    try:
-      prompt = (
-          "Detailed cinematic 3D-lit background environment only, NO characters, "
-          "NO text, NO watermark, vertical 9:16 framing. Scene: "
-          f"{visual_desc}, warm golden sunlight, soft shadows, rich depth."
-      )
-      url = (
-          "https://generativelanguage.googleapis.com/v1beta/models/"
-          f"gemini-2.5-flash-image:generateContent?key={GEMINI_API_KEY}"
-      )
-      resp = requests.post(
-          url,
-          json={
-              "contents": [{"parts": [{"text": prompt}]}],
-              "generationConfig": {"responseModalities": ["IMAGE"]},
-          },
-          timeout=25,
-      )
-      if resp.status_code == 200:
-        candidates = resp.json().get("candidates") or []
-        parts = (
-            (candidates[0].get("content") or {}).get("parts") or []
-            if candidates
-            else []
-        )
-        for p in parts:
-          inline = p.get("inlineData") or p.get("inline_data")
-          if inline and inline.get("data"):
-            raw_bytes = base64.b64decode(inline["data"])
-            with open(cached_path, "wb") as f:
-              f.write(raw_bytes)
-            return Image.open(cached_path).convert("RGB").resize((W, H))
-      else:
-        print(f"[bg] Gemini image status {resp.status_code}, using local backdrop")
-    except Exception as exc:
-      print(f"[bg] background generation fallback: {exc}")
-
-  bg = Image.new("RGB", (W, H), (165, 138, 102))
-  draw = ImageDraw.Draw(bg)
-  draw.rectangle([0, 0, W, 520], fill=(176, 154, 122))
-  draw.rectangle([0, 520, W, H], fill=(148, 116, 78))
-  draw.rectangle([0, 120, 190, 540], fill=(138, 86, 62))
-  draw.rectangle([340, 210, W, 530], fill=(146, 122, 92))
-  bg.save(cached_path)
-  return bg
+def project_3d(x, y, z, cam_x, cam_y, fov=420.0):
+  dz = max(120.0, z)
+  sx = (W / 2.0) + ((x - cam_x) * fov) / dz
+  sy = (H * 0.46) + ((y - cam_y) * fov) / dz
+  return int(sx), int(sy)
 
 
-def draw_outlined_text(draw, xy, text, font, fill=(255, 255, 255), stroke=5):
+def draw_local_3d_backdrop(draw, t_norm, scene_idx):
+  cam_x = 35.0 * math.sin(t_norm * 2 * math.pi + scene_idx)
+  cam_y = -14.0 + 8.0 * math.cos(t_norm * 2 * math.pi)
+
+  # Golden-hour sky & dusty street ground
+  draw.rectangle([0, 0, W, 530], fill=(178, 152, 116))
+  draw.rectangle([0, 530, W, H], fill=(146, 114, 76))
+
+  # Left & right buildings in 3D perspective
+  b_left = [
+      project_3d(-360, -180, 780, cam_x, cam_y),
+      project_3d(-120, -180, 780, cam_x, cam_y),
+      project_3d(-120, 120, 240, cam_x, cam_y),
+      project_3d(-360, 120, 240, cam_x, cam_y),
+  ]
+  draw.polygon(b_left, fill=(134, 82, 58), outline=(55, 36, 26))
+
+  b_right = [
+      project_3d(130, -140, 820, cam_x, cam_y),
+      project_3d(360, -140, 820, cam_x, cam_y),
+      project_3d(360, 120, 240, cam_x, cam_y),
+      project_3d(130, 120, 240, cam_x, cam_y),
+  ]
+  draw.polygon(b_right, fill=(148, 122, 92), outline=(55, 42, 30))
+
+  # Street depth lines
+  for gx in range(-4, 5):
+    p_back = project_3d(gx * 75.0, 120.0, 850.0, cam_x, cam_y)
+    p_front = project_3d(gx * 75.0, 120.0, 210.0, cam_x, cam_y)
+    draw.line([p_back, p_front], fill=(118, 90, 58), width=2)
+
+
+def draw_outlined_text(draw, xy, text, font, fill=(255, 224, 26), stroke=6):
   x, y = xy
   for dx in range(-stroke, stroke + 1):
     for dy in range(-stroke, stroke + 1):
@@ -193,20 +165,14 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
       outline=(15, 15, 18),
       width=4,
   )
-  draw.rounded_rectangle(
-      [cx - 42, cy + 14, cx - 8, cy + 94],
-      radius=10,
-      fill=(92, 134, 68),
-      outline=(15, 15, 18),
-      width=4,
-  )
-  draw.rounded_rectangle(
-      [cx + 8, cy + 14, cx + 42, cy + 94],
-      radius=10,
-      fill=(92, 134, 68),
-      outline=(15, 15, 18),
-      width=4,
-  )
+  for vx in (cx - 42, cx + 8):
+    draw.rounded_rectangle(
+        [vx, cy + 14, vx + 34, cy + 94],
+        radius=10,
+        fill=(92, 134, 68),
+        outline=(15, 15, 18),
+        width=4,
+    )
 
   gesture = int(18 * math.sin(t_norm * 4 * math.pi))
   draw.line(
@@ -256,7 +222,9 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
   blinking = (frame_idx % 18) == 0
   for ex in (hx - 20, hx + 22):
     if blinking:
-      draw.line([(ex - 12, hy - 6), (ex + 12, hy - 6)], fill=(15, 15, 18), width=4)
+      draw.line(
+          [(ex - 12, hy - 6), (ex + 12, hy - 6)], fill=(15, 15, 18), width=4
+      )
     else:
       draw.ellipse(
           [ex - 15, hy - 22, ex + 15, hy + 12],
@@ -283,18 +251,16 @@ def draw_rick_clips_character(draw, t_norm, frame_idx):
         width=3,
     )
   else:
-    draw.line([(hx - 10, hy + 26), (hx + 14, hy + 26)], fill=(15, 15, 18), width=4)
+    draw.line(
+        [(hx - 10, hy + 26), (hx + 14, hy + 26)], fill=(15, 15, 18), width=4
+    )
 
 
-def render_frame(bg_img, scene, t_norm, frame_idx, f_cap):
-  zoom = 1.0 + 0.04 * math.sin(t_norm * math.pi)
-  zw, zh = int(W * zoom), int(H * zoom)
-  resized = bg_img.resize((zw, zh), Image.Resampling.BILINEAR)
-  ox = max(0, (zw - W) // 2 + int(10 * math.sin(t_norm * 2 * math.pi)))
-  oy = max(0, (zh - H) // 2)
-  frame = resized.crop((ox, oy, ox + W, oy + H)).convert("RGB")
+def render_frame(scene, idx, t_norm, frame_idx, f_cap):
+  frame = Image.new("RGB", (W, H), (178, 152, 116))
   draw = ImageDraw.Draw(frame)
 
+  draw_local_3d_backdrop(draw, t_norm, idx)
   draw_rick_clips_character(draw, t_norm, frame_idx)
 
   caption = (
@@ -310,30 +276,25 @@ def render_frame(bg_img, scene, t_norm, frame_idx, f_cap):
       tw = bbox[2] - bbox[0]
       x_pos = max(20, (W - tw) // 2)
       y_pos = 640 + idx_l * 58
-      draw_outlined_text(
-          draw, (x_pos, y_pos), line, f_cap, fill=(255, 224, 26), stroke=6
-      )
+      draw_outlined_text(draw, (x_pos, y_pos), line, f_cap)
 
   return frame
 
 
 def build_audio(scenes, tmp_dir):
-  total_sec = max(3, sum(safe_seconds(sc.get("seconds"), 5) for sc in scenes))
+  total_sec = max(3, sum(safe_seconds(sc.get("seconds"), 4) for sc in scenes))
   out_wav = os.path.join(tmp_dir, "mix.wav")
   concat_txt = os.path.join(tmp_dir, "concat.txt")
   voice_wav = os.path.join(tmp_dir, "voice.wav")
 
   seg_paths = []
   for i, sc in enumerate(scenes):
-    secs = safe_seconds(sc.get("seconds"), 5)
+    secs = safe_seconds(sc.get("seconds"), 4)
     raw_line = sc.get("narration") or sc.get("on_screen_text") or ""
-    voice_choice = "female" if i % 2 == 1 else "male"
     mp3_p = os.path.join(tmp_dir, f"tts_{i}.mp3")
     seg_wav = os.path.join(tmp_dir, f"seg_{i}.wav")
 
-    has_speech = synthesize_scene_mp3(
-        raw_line, mp3_p, voice_gender=voice_choice
-    )
+    has_speech = synthesize_scene_mp3(raw_line, mp3_p)
     if has_speech:
       try:
         subprocess.run(
@@ -359,7 +320,7 @@ def build_audio(scenes, tmp_dir):
             stderr=subprocess.DEVNULL,
         )
       except Exception as exc:
-        print(f"[audio] ffmpeg segment {i} failed, using silence: {exc}")
+        print(f"[audio] ffmpeg segment {i} failed: {exc}")
         has_speech = False
 
     if (
@@ -450,12 +411,11 @@ async def render_video(req: Request):
         [s for s in raw_scenes if isinstance(s, dict)]
         if isinstance(raw_scenes, list)
         else []
-    )
+    )[:6]
     if not scenes:
       scenes = [
           {
-              "seconds": 5,
-              "visual": "indian street",
+              "seconds": 4,
               "on_screen_text": "RICKS CLIPS STYLE",
               "narration": (
                   str(body.get("title") if isinstance(body, dict) else "")
@@ -471,12 +431,11 @@ async def render_video(req: Request):
     with tempfile.TemporaryDirectory() as tmp:
       frame_idx = 0
       for i, sc in enumerate(scenes):
-        secs = safe_seconds(sc.get("seconds"), 5)
+        secs = safe_seconds(sc.get("seconds"), 4)
         n_frames = max(1, secs * FPS)
-        bg_img = get_scene_background(sc, i)
         for f in range(n_frames):
           t_norm = f / max(1, n_frames)
-          img = render_frame(bg_img, sc, t_norm, frame_idx, f_cap)
+          img = render_frame(sc, i, t_norm, frame_idx, f_cap)
           img.save(os.path.join(tmp, f"f_{frame_idx:05d}.png"))
           frame_idx += 1
 
