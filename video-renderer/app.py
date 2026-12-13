@@ -2,7 +2,7 @@ import math, os, subprocess, tempfile, textwrap, uuid
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from gtts import gTTS
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 app = FastAPI()
 OUTPUT_DIR = "/tmp/videos"
@@ -78,6 +78,14 @@ SCENES_STYLE = {
 }
 
 
+def safe_seconds(val, default=5):
+  try:
+    n = int(float(val))
+    return max(3, min(7, n))
+  except (TypeError, ValueError):
+    return default
+
+
 def project_3d(x, y, z, cam_x, cam_y, fov=420.0):
   dz = max(120.0, z)
   sx = (W / 2.0) + ((x - cam_x) * fov) / dz
@@ -90,23 +98,19 @@ def draw_3d_room(draw, style, t_norm, scene_idx):
   cam_x = 45.0 * math.sin(t_norm * 2 * math.pi + scene_idx)
   cam_y = -18.0 + 10.0 * math.cos(t_norm * 2 * math.pi)
 
-  # Fill background
   draw.rectangle([0, 0, W, H], fill=style["wall_top"])
 
-  # Back wall & floor bounds in 3D world space (y down, z into depth)
   room_w = 340.0
   room_h = 220.0
   z_near = 190.0
   z_far = 920.0
 
-  # Back wall quad
   tl = project_3d(-room_w, -room_h, z_far, cam_x, cam_y)
   tr = project_3d(room_w, -room_h, z_far, cam_x, cam_y)
   br = project_3d(room_w, room_h * 0.55, z_far, cam_x, cam_y)
   bl = project_3d(-room_w, room_h * 0.55, z_far, cam_x, cam_y)
   draw.polygon([tl, tr, br, bl], fill=style["wall_bot"])
 
-  # Left & right 3D side walls
   ntl = project_3d(-room_w, -room_h, z_near, cam_x, cam_y)
   ntr = project_3d(room_w, -room_h, z_near, cam_x, cam_y)
   nbr = project_3d(room_w, room_h * 0.55, z_near, cam_x, cam_y)
@@ -114,8 +118,6 @@ def draw_3d_room(draw, style, t_norm, scene_idx):
 
   draw.polygon([ntl, tl, bl, nbl], fill=style["floor_b"])
   draw.polygon([ntr, tr, br, nbr], fill=style["floor_b"])
-
-  # 3D perspective floor plane + depth grid lines
   draw.polygon([bl, br, nbr, nbl], fill=style["floor_a"])
 
   num_z_lines = 10
@@ -141,7 +143,6 @@ def draw_3d_room(draw, style, t_norm, scene_idx):
         width=2,
     )
 
-  # Subtle 3D floating stage / platform under character
   plat_w = 135.0
   plat_z1, plat_z2 = 340.0, 520.0
   plat_y = room_h * 0.55
@@ -158,13 +159,11 @@ def draw_3d_room(draw, style, t_norm, scene_idx):
 
 def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
   mood = style["mood"]
-  # Body bounce & expressive tilt
   bounce = int(9 * abs(math.sin(t_norm * 3 * math.pi)))
   tilt = 5.0 * math.sin(t_norm * 2 * math.pi)
   cx = int(W * 0.5 + 18 * math.sin(t_norm * 2 * math.pi))
   cy = int(H * 0.54 - bounce)
 
-  # Torso / hoodie with thick comic outline
   torso_box = [cx - 56, cy + 36, cx + 56, cy + 152]
   draw.rounded_rectangle(
       torso_box,
@@ -173,14 +172,8 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
       outline=(10, 12, 20, 255),
       width=5,
   )
-  # Inner accent stripe
-  draw.line(
-      [(cx, cy + 44), (cx, cy + 144)],
-      fill=style["accent"],
-      width=4,
-  )
+  draw.line([(cx, cy + 44), (cx, cy + 144)], fill=style["accent"], width=4)
 
-  # Head with expressive tilt
   hx = cx + int(tilt * 0.8)
   hy = cy - 22
   hr = 54
@@ -190,7 +183,6 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
       outline=(10, 12, 20, 255),
       width=5,
   )
-  # Spiky/stylized hair cap
   draw.pieslice(
       [hx - hr - 2, hy - hr - 8, hx + hr + 2, hy + 8],
       start=185,
@@ -200,8 +192,7 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
       width=4,
   )
 
-  # Blink every ~2.5s
-  is_blinking = (frame_idx % 16) == 0
+  is_blinking = (frame_idx % 12) == 0
   eye_y = hy - 4
   left_eye_x = hx - 20
   right_eye_x = hx + 20
@@ -229,7 +220,6 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
       py = eye_y + int(2 * math.cos(t_norm * 2 * math.pi))
       draw.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(15, 18, 30, 255))
 
-  # Expressive eyebrows based on mood
   brow_offset = -5 if mood == "hyped" else (-2 if mood == "curious" else 2)
   draw.line(
       [
@@ -248,7 +238,6 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
       width=4,
   )
 
-  # Animated talking mouth
   mouth_y = hy + 24
   talk_open = abs(math.sin(t_norm * 10 * math.pi))
   if talk_open > 0.35:
@@ -273,7 +262,7 @@ def draw_expressive_2d_character(draw, style, t_norm, frame_idx):
 def render_frame(
     scene, idx, total, t_norm, progress, frame_idx, f_tag, f_ost, f_nar
 ):
-  visual = (scene.get("visual") or "default").lower()
+  visual = str(scene.get("visual") or "default").lower()
   style = SCENES_STYLE.get(
       visual,
       {
@@ -293,7 +282,6 @@ def render_frame(
   draw_3d_room(draw, style, t_norm, idx)
   draw_expressive_2d_character(draw, style, t_norm, frame_idx)
 
-  # Top comic tag pill
   tag_txt = f"CLIP {idx + 1}/{max(1, total)}  •  {visual.upper()}"
   draw.rounded_rectangle(
       [28, 42, W - 28, 84],
@@ -304,8 +292,8 @@ def render_frame(
   )
   draw.text((44, 51), tag_txt, fill=style["rim"], font=f_tag)
 
-  # On-screen hook card
-  ost = textwrap.fill((scene.get("on_screen_text") or "").strip(), 22)
+  ost_raw = str(scene.get("on_screen_text") or "").strip()
+  ost = textwrap.fill(ost_raw, 22) if ost_raw else ""
   if ost:
     draw.rounded_rectangle(
         [28, 102, W - 28, 232],
@@ -318,8 +306,8 @@ def render_frame(
         (44, 118), ost, fill=(255, 255, 255, 255), font=f_ost, spacing=6
     )
 
-  # Bottom narration subtitle box
-  nar = textwrap.fill((scene.get("narration") or "").strip(), 34)
+  nar_raw = str(scene.get("narration") or "").strip()
+  nar = textwrap.fill(nar_raw, 34) if nar_raw else ""
   draw.rounded_rectangle(
       [24, H - 245, W - 24, H - 52],
       radius=18,
@@ -331,7 +319,6 @@ def render_frame(
       (40, H - 226), nar, fill=(248, 250, 252, 255), font=f_nar, spacing=6
   )
 
-  # Progress bar
   bar_w = int((W - 48) * max(0.0, min(1.0, progress)))
   draw.rounded_rectangle(
       [24, H - 28, W - 24, H - 18], radius=5, fill=(255, 255, 255, 55)
@@ -345,7 +332,7 @@ def render_frame(
 
 
 def build_audio(scenes, tmp_dir):
-  total_sec = max(3, sum(max(3, min(7, int(sc.get("seconds", 6)))) for sc in scenes))
+  total_sec = max(3, sum(safe_seconds(sc.get("seconds"), 5) for sc in scenes))
   out_wav = os.path.join(tmp_dir, "mix.wav")
   base_silence = os.path.join(tmp_dir, "silence.wav")
 
@@ -369,13 +356,15 @@ def build_audio(scenes, tmp_dir):
   clips = []
   offset_ms = 0
   for i, sc in enumerate(scenes):
-    secs = max(3, min(7, int(sc.get("seconds", 6))))
-    line = (sc.get("narration") or sc.get("on_screen_text") or "").strip()
+    secs = safe_seconds(sc.get("seconds"), 5)
+    line = str(
+        sc.get("narration") or sc.get("on_screen_text") or ""
+    ).strip()
     if line:
       mp3_p = os.path.join(tmp_dir, f"tts_{i}.mp3")
       wav_p = os.path.join(tmp_dir, f"tts_{i}.wav")
       try:
-        gTTS(text=line, lang="en").save(mp3_p)
+        gTTS(text=line[:300], lang="en").save(mp3_p)
         subprocess.run(
             [
                 "ffmpeg",
@@ -412,7 +401,7 @@ def build_audio(scenes, tmp_dir):
     for idx, (wp, dms) in enumerate(clips, start=1):
       inputs.extend(["-i", wp])
       lbl = f"[v{idx}]"
-      filters.append(f"[{idx}:a]adelay={dms}|{dms}{lbl}")
+      filters.append(f"[{idx}:a]adelay={dms}[vpad{idx}];[vpad{idx}]apad{lbl}")
       labels.append(lbl)
     filters.append(
         f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0[vout]"
@@ -435,7 +424,6 @@ def build_audio(scenes, tmp_dir):
         stderr=subprocess.DEVNULL,
     )
 
-  # Soft low-frequency pulse + voiceover
   subprocess.run(
       [
           "ffmpeg",
@@ -463,71 +451,85 @@ def build_audio(scenes, tmp_dir):
 
 @app.post("/render")
 async def render_video(req: Request):
-  body = await req.json()
-  scenes = body.get("scenes", []) or [
-      {
-          "seconds": 5,
-          "visual": "city",
-          "on_screen_text": "Ricks Clips Style",
-          "narration": body.get("title", "Short video clip"),
-      }
-  ]
-  vid_id = uuid.uuid4().hex[:10]
-  mp4_path = os.path.join(OUTPUT_DIR, f"{vid_id}.mp4")
-
-  f_tag = get_font(19, bold=True)
-  f_ost = get_font(27, bold=True)
-  f_nar = get_font(21, bold=False)
-
-  with tempfile.TemporaryDirectory() as tmp:
-    frame_idx = 0
-    total_frames = sum(
-        max(1, max(3, min(7, int(sc.get("seconds", 6)))) * FPS) for sc in scenes
+  try:
+    body = await req.json()
+    raw_scenes = body.get("scenes") if isinstance(body, dict) else []
+    scenes = (
+        [s for s in raw_scenes if isinstance(s, dict)]
+        if isinstance(raw_scenes, list)
+        else []
     )
-    for i, sc in enumerate(scenes):
-      secs = max(3, min(7, int(sc.get("seconds", 6))))
-      n_frames = max(1, secs * FPS)
-      for f in range(n_frames):
-        t_norm = f / max(1, n_frames)
-        prog = (frame_idx + 1) / max(1, total_frames)
-        img = render_frame(
-            sc, i, len(scenes), t_norm, prog, frame_idx, f_tag, f_ost, f_nar
-        )
-        img.save(os.path.join(tmp, f"f_{frame_idx:05d}.png"))
-        frame_idx += 1
+    if not scenes:
+      scenes = [
+          {
+              "seconds": 5,
+              "visual": "city",
+              "on_screen_text": "Ricks Clips Style",
+              "narration": str(
+                  body.get("title") if isinstance(body, dict) else ""
+              )
+              or "Short video clip",
+          }
+      ]
 
-    audio_wav = build_audio(scenes, tmp)
+    vid_id = uuid.uuid4().hex[:10]
+    mp4_path = os.path.join(OUTPUT_DIR, f"{vid_id}.mp4")
 
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-framerate",
-            str(FPS),
-            "-i",
-            os.path.join(tmp, "f_%05d.png"),
-            "-i",
-            audio_wav,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-shortest",
-            mp4_path,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    f_tag = get_font(19, bold=True)
+    f_ost = get_font(27, bold=True)
+    f_nar = get_font(21, bold=False)
 
-  base_url = str(req.base_url).rstrip("/")
-  return {"video_url": f"{base_url}/video/{vid_id}.mp4"}
+    with tempfile.TemporaryDirectory() as tmp:
+      frame_idx = 0
+      total_frames = sum(
+          max(1, safe_seconds(sc.get("seconds"), 5) * FPS) for sc in scenes
+      )
+      for i, sc in enumerate(scenes):
+        secs = safe_seconds(sc.get("seconds"), 5)
+        n_frames = max(1, secs * FPS)
+        for f in range(n_frames):
+          t_norm = f / max(1, n_frames)
+          prog = (frame_idx + 1) / max(1, total_frames)
+          img = render_frame(
+              sc, i, len(scenes), t_norm, prog, frame_idx, f_tag, f_ost, f_nar
+          )
+          img.save(os.path.join(tmp, f"f_{frame_idx:05d}.png"))
+          frame_idx += 1
+
+      audio_wav = build_audio(scenes, tmp)
+
+      subprocess.run(
+          [
+              "ffmpeg",
+              "-y",
+              "-framerate",
+              str(FPS),
+              "-i",
+              os.path.join(tmp, "f_%05d.png"),
+              "-i",
+              audio_wav,
+              "-c:v",
+              "libx264",
+              "-preset",
+              "ultrafast",
+              "-pix_fmt",
+              "yuv420p",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "128k",
+              "-shortest",
+              mp4_path,
+          ],
+          check=True,
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+      )
+
+    base_url = str(req.base_url).rstrip("/")
+    return {"video_url": f"{base_url}/video/{vid_id}.mp4"}
+  except Exception as exc:
+    return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 @app.get("/video/{filename}")
