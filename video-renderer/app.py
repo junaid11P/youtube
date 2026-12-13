@@ -1,14 +1,28 @@
-import math, os, subprocess, tempfile, textwrap, uuid
+import base64
+import math
+import os
+import re
+import subprocess
+import tempfile
+import textwrap
+import uuid
+
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from gtts import gTTS
 from PIL import Image, ImageDraw, ImageFont
+import requests
 
 app = FastAPI()
 OUTPUT_DIR = "/tmp/videos"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 W, H, FPS = 540, 960, 4
+
+TIKTOK_VOICES = {
+    "male": "en_us_006",
+    "female": "en_us_001",
+}
 
 
 def get_font(size, bold=True):
@@ -84,6 +98,49 @@ def safe_seconds(val, default=5):
     return max(3, min(7, n))
   except (TypeError, ValueError):
     return default
+
+
+def clean_text_for_speech(text: str) -> str:
+  if not text:
+    return ""
+  text = re.sub(r"[*`_#\"']", "", str(text))
+  text = re.sub(r"\s+", " ", text).strip()
+  return text
+
+
+def synthesize_scene_mp3(
+    text: str, out_mp3: str, voice_gender: str = "male"
+) -> bool:
+  cleaned = clean_text_for_speech(text)
+  if not cleaned:
+    return False
+  snippet = cleaned[:280]
+
+  voice_id = TIKTOK_VOICES.get(voice_gender, "en_us_006")
+  try:
+    resp = requests.post(
+        "https://tiktok-tts.weilnet.workers.dev/api/generation",
+        json={"text": snippet, "voice": voice_id},
+        timeout=15,
+    )
+    if resp.status_code == 200:
+      data = resp.json() if resp.content else {}
+      b64_audio = data.get("data")
+      if b64_audio:
+        audio_bytes = base64.b64decode(b64_audio)
+        with open(out_mp3, "wb") as f:
+          f.write(audio_bytes)
+        if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 0:
+          return True
+  except Exception as exc:
+    print(f"[tts] TikTok TTS failed ({voice_id}), falling back to gTTS: {exc}")
+
+  try:
+    gTTS(text=snippet, lang="en", slow=False).save(out_mp3)
+    return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 0
+  except Exception as exc:
+    print(f"[tts] gTTS fallback failed: {exc}")
+    return False
 
 
 def project_3d(x, y, z, cam_x, cam_y, fov=420.0):
@@ -333,37 +390,22 @@ def render_frame(
 def build_audio(scenes, tmp_dir):
   total_sec = max(3, sum(safe_seconds(sc.get("seconds"), 5) for sc in scenes))
   out_wav = os.path.join(tmp_dir, "mix.wav")
-  base_silence = os.path.join(tmp_dir, "silence.wav")
+  concat_txt = os.path.join(tmp_dir, "concat.txt")
+  voice_wav = os.path.join(tmp_dir, "voice.wav")
 
-  subprocess.run(
-      [
-          "ffmpeg",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          f"anullsrc=r=44100:cl=mono:d={total_sec}",
-          "-c:a",
-          "pcm_s16le",
-          base_silence,
-      ],
-      check=True,
-      stdout=subprocess.DEVNULL,
-      stderr=subprocess.DEVNULL,
-  )
-
-  clips = []
-  offset_ms = 0
+  seg_paths = []
   for i, sc in enumerate(scenes):
     secs = safe_seconds(sc.get("seconds"), 5)
-    line = str(
-        sc.get("narration") or sc.get("on_screen_text") or ""
-    ).strip()
-    if line:
-      mp3_p = os.path.join(tmp_dir, f"tts_{i}.mp3")
-      wav_p = os.path.join(tmp_dir, f"tts_{i}.wav")
+    raw_line = sc.get("narration") or sc.get("on_screen_text") or ""
+    voice_choice = "female" if i % 2 == 1 else "male"
+    mp3_p = os.path.join(tmp_dir, f"tts_{i}.mp3")
+    seg_wav = os.path.join(tmp_dir, f"seg_{i}.wav")
+
+    has_speech = synthesize_scene_mp3(
+        raw_line, mp3_p, voice_gender=voice_choice
+    )
+    if has_speech:
       try:
-        gTTS(text=line[:300], lang="en").save(mp3_p)
         subprocess.run(
             [
                 "ffmpeg",
@@ -371,7 +413,7 @@ def build_audio(scenes, tmp_dir):
                 "-i",
                 mp3_p,
                 "-af",
-                "apad",
+                f"apad=pad_dur={secs}",
                 "-t",
                 str(secs),
                 "-ar",
@@ -380,63 +422,84 @@ def build_audio(scenes, tmp_dir):
                 "1",
                 "-c:a",
                 "pcm_s16le",
-                wav_p,
+                seg_wav,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        clips.append((wav_p, offset_ms))
-      except Exception:
-        pass
-    offset_ms += secs * 1000
+      except Exception as exc:
+        print(f"[audio] ffmpeg segment {i} failed, using silence: {exc}")
+        has_speech = False
 
-  voice_track = base_silence
-  if clips:
-    voice_track = os.path.join(tmp_dir, "voice.wav")
-    inputs = ["-i", base_silence]
-    filters = []
-    labels = ["[0:a]"]
-    for idx, (wp, dms) in enumerate(clips, start=1):
-      inputs.extend(["-i", wp])
-      lbl = f"[v{idx}]"
-      filters.append(f"[{idx}:a]adelay={dms}[vpad{idx}];[vpad{idx}]apad{lbl}")
-      labels.append(lbl)
-    filters.append(
-        f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0[vout]"
-    )
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            *inputs,
-            "-filter_complex",
-            ";".join(filters),
-            "-map",
-            "[vout]",
-            "-c:a",
-            "pcm_s16le",
-            voice_track,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    if (
+        not has_speech
+        or not os.path.exists(seg_wav)
+        or os.path.getsize(seg_wav) == 0
+    ):
+      subprocess.run(
+          [
+              "ffmpeg",
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              f"anullsrc=r=44100:cl=mono:d={secs}",
+              "-c:a",
+              "pcm_s16le",
+              seg_wav,
+          ],
+          check=True,
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+      )
+    seg_paths.append(seg_wav)
+
+  with open(concat_txt, "w", encoding="utf-8") as f:
+    for p in seg_paths:
+      f.write(f"file '{p}'\n")
+
+  subprocess.run(
+      [
+          "ffmpeg",
+          "-y",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          concat_txt,
+          "-ar",
+          "44100",
+          "-ac",
+          "1",
+          "-c:a",
+          "pcm_s16le",
+          voice_wav,
+      ],
+      check=True,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+  )
 
   subprocess.run(
       [
           "ffmpeg",
           "-y",
           "-i",
-          voice_track,
+          voice_wav,
           "-f",
           "lavfi",
           "-i",
-          f"sine=frequency=58:duration={total_sec}",
+          f"sine=frequency=110:duration={total_sec}",
           "-filter_complex",
-          "[0:a]volume=1.35[vo];[1:a]volume=0.05[sub];[vo][sub]amix=inputs=2:duration=first[aout]",
+          "[0:a]volume=1.4[vo];[1:a]volume=0.04[bed];[vo][bed]amix=inputs=2:duration=first[aout]",
           "-map",
           "[aout]",
+          "-ar",
+          "44100",
+          "-ac",
+          "1",
           "-c:a",
           "pcm_s16le",
           out_wav,
