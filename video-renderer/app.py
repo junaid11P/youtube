@@ -19,7 +19,7 @@ BG_CACHE_DIR = "/tmp/bg_cache"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(BG_CACHE_DIR, exist_ok=True)
 
-W, H, FPS = 540, 960, 6
+W, H, FPS = 540, 960, 4
 
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv(
