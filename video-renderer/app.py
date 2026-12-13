@@ -90,8 +90,7 @@ def project_3d(x, y, z, cam_x, cam_y, fov=420.0):
   dz = max(120.0, z)
   sx = (W / 2.0) + ((x - cam_x) * fov) / dz
   sy = (H * 0.46) + ((y - cam_y) * fov) / dz
-  scale = fov / dz
-  return sx, sy, scale
+  return int(sx), int(sy)
 
 
 def draw_3d_room(draw, style, t_norm, scene_idx):
@@ -538,6 +537,3 @@ def get_video(filename: str):
   if not os.path.exists(path):
     return JSONResponse({"error": "not found"}, status_code=404)
   return FileResponse(path, media_type="video/mp4")
-
-
-
